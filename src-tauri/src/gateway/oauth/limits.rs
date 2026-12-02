@@ -1169,6 +1169,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attach_quota_estimates_estimates_exhausted_new_window_for_trusted_account() {
+        let (_dir, db, provider_id) = quota_test_provider();
+        let app = tauri::test::mock_app();
+        let now = crate::shared::time::now_unix_seconds();
+        let window_start = now - 3600;
+        {
+            let conn = db.open_connection().unwrap();
+            conn.execute(
+                "UPDATE providers SET oauth_cost_start_at = ?1 WHERE id = ?2",
+                rusqlite::params![window_start - 3600, provider_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO request_logs(trace_id, cli_key, method, path, status, created_at,
+                  final_provider_id, cost_usd_femto)
+                 VALUES ('exhausted-5h', 'codex', 'POST', '/responses', 200, ?1, ?2, 6000000000000000)",
+                rusqlite::params![now - 60, provider_id],
+            )
+            .unwrap();
+        }
+        let details = crate::providers::get_oauth_details(&db, provider_id).unwrap();
+        let mut result = parsed_codex(serde_json::json!({"rate_limit": {
+            "primary_window": {"used_percent": 100, "reset_at": window_start + 5 * 3600, "limit_window_seconds": 18000},
+            "secondary_window": {"used_percent": 16, "reset_at": window_start + 7 * 86400, "limit_window_seconds": 604800}
+        }}));
+        let revision = read_snapshot_revision(&db, provider_id).await.unwrap();
+        save_result(app.handle(), &db, &details, &mut result, revision)
+            .await
+            .unwrap();
+        attach_quota_estimates(&db, provider_id, &mut result).await;
+        let estimates = result.quota_estimates.as_ref().unwrap();
+        let short = estimates.short.as_ref().unwrap();
+        assert_eq!(short.used_usd, Some(6.0));
+        assert_eq!(short.estimated_total_usd, Some(6.0));
+        assert_eq!(short.estimated_remaining_usd, Some(0.0));
+        let weekly = estimates.weekly.as_ref().unwrap();
+        assert_eq!(weekly.used_usd, Some(6.0));
+        assert_eq!(weekly.estimated_total_usd, Some(37.5));
+        assert_eq!(weekly.estimated_remaining_usd, Some(31.5));
+    }
+
+    #[tokio::test]
     async fn quota_sampling_reset_rejects_pre_reset_enrichment() {
         let (_dir, db, provider_id) = quota_test_provider();
         let app = tauri::test::mock_app();
