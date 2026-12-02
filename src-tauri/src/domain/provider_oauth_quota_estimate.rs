@@ -70,10 +70,24 @@ pub(crate) fn invalidate_sampling(
     tx: &rusqlite::Transaction<'_>,
     provider_id: Option<i64>,
 ) -> AppResult<()> {
+    invalidate_sampling_at(
+        tx,
+        provider_id,
+        crate::shared::time::now_unix_seconds().saturating_add(1),
+    )
+}
+
+pub(crate) fn invalidate_sampling_at(
+    tx: &rusqlite::Transaction<'_>,
+    provider_id: Option<i64>,
+    min_cost_start_at: i64,
+) -> AppResult<()> {
     tx.execute(
-        "UPDATE providers SET oauth_quota_baselines_json = NULL
+        "UPDATE providers
+         SET oauth_quota_baselines_json = NULL,
+             oauth_cost_start_at = MAX(COALESCE(oauth_cost_start_at, 0), ?2)
          WHERE (?1 IS NULL OR id = ?1) AND auth_mode = 'oauth'",
-        [provider_id],
+        params![provider_id, min_cost_start_at],
     )
     .map_err(|e| db_err!("failed to reset OAuth quota sampling: {e}"))?;
     tx.execute(
@@ -85,7 +99,44 @@ pub(crate) fn invalidate_sampling(
     Ok(())
 }
 
-/// Match local costs to the utilization change since the first quota sample.
+pub(crate) fn advance_cost_start_at(
+    tx: &rusqlite::Transaction<'_>,
+    provider_id: i64,
+    min_cost_start_at: i64,
+) -> AppResult<()> {
+    tx.execute(
+        "UPDATE providers
+         SET oauth_cost_start_at = MAX(COALESCE(oauth_cost_start_at, 0), ?2)
+         WHERE id = ?1 AND auth_mode = 'oauth'",
+        params![provider_id, min_cost_start_at],
+    )
+    .map_err(|e| db_err!("failed to advance OAuth quota cost boundary: {e}"))?;
+    Ok(())
+}
+
+fn query_window_cost(
+    conn: &Connection,
+    provider_id: i64,
+    cost_start_at: i64,
+    now_unix: i64,
+    sample_start_at_ms: i64,
+    now_ms: i64,
+) -> AppResult<(f64, i64, i64)> {
+    conn.query_row(
+        WINDOW_COST_SQL,
+        params![
+            provider_id,
+            cost_start_at,
+            now_unix,
+            sample_start_at_ms,
+            now_ms
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .map_err(|e| db_err!("failed to query OAuth quota estimate costs: {e}"))
+}
+
+/// Match local costs to the utilization change since the sampling baseline.
 pub(crate) fn estimate_window(
     conn: &Connection,
     provider_id: i64,
@@ -114,41 +165,90 @@ pub(crate) fn estimate_window(
     };
     let cost_start_at = start_at.max(window.cost_start_at.unwrap_or(start_at));
     let current_used_percent = 100.0 - remaining;
-    if !baseline.as_ref().is_some_and(|baseline| {
-        baseline.window_start == start_at
-            && baseline.window_end == reset_at
-            && baseline
-                .sample_start_at_ms
-                .is_some_and(|sample| sample >= cost_start_at * 1000)
-            && baseline.used_percent <= current_used_percent
-    }) {
-        *baseline = Some(OAuthQuotaBaseline {
-            window_start: start_at,
-            window_end: reset_at,
-            sample_start_at_ms: Some(now_ms.saturating_add(1).max(cost_start_at * 1000)),
-            used_percent: current_used_percent,
+    let same_window = baseline
+        .as_ref()
+        .is_some_and(|b| b.window_start == start_at && b.window_end == reset_at);
+    let baseline_valid = same_window
+        && baseline.as_ref().is_some_and(|b| {
+            b.sample_start_at_ms
+                .is_some_and(|sample| sample >= cost_start_at.saturating_mul(1000))
+                && b.used_percent <= current_used_percent
         });
-    }
-    let baseline = baseline.as_ref().expect("initialized quota baseline");
 
     // Account ownership still follows request start; sampling follows completion
     // so requests in flight at the first observation are not permanently lost.
     // TOTAL avoids SQLite integer-SUM overflow. Like sub2api, estimate from
     // recorded costs even when other requests are unpriced. Keep their count
     // so the UI can explain that the estimate may be incomplete.
-    let (cost_femto, sample_count, unpriced_count): (f64, i64, i64) = conn
-        .query_row(
-            WINDOW_COST_SQL,
-            params![
-                provider_id,
-                cost_start_at,
-                now_unix,
-                baseline.sample_start_at_ms,
-                now_ms
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(|e| db_err!("failed to query OAuth quota estimate costs: {e}"))?;
+    let (cost_femto, sample_count, unpriced_count) = if baseline_valid {
+        let sample_start_at_ms = baseline
+            .as_ref()
+            .and_then(|b| b.sample_start_at_ms)
+            .expect("validated quota baseline");
+        query_window_cost(
+            conn,
+            provider_id,
+            cost_start_at,
+            now_unix,
+            sample_start_at_ms,
+            now_ms,
+        )?
+    } else if !same_window
+        && window
+            .cost_start_at
+            .is_some_and(|trusted_since| trusted_since <= start_at)
+    {
+        // An account already trusted before this window began has complete local
+        // logs from window start unless upstream grew with zero local requests.
+        let window_start_ms = start_at.saturating_mul(1000);
+        let window_costs = query_window_cost(
+            conn,
+            provider_id,
+            cost_start_at,
+            now_unix,
+            window_start_ms,
+            now_ms,
+        )?;
+        if window_costs.1 > 0 || current_used_percent == 0.0 {
+            *baseline = Some(OAuthQuotaBaseline {
+                window_start: start_at,
+                window_end: reset_at,
+                sample_start_at_ms: Some(window_start_ms),
+                used_percent: 0.0,
+            });
+            window_costs
+        } else {
+            let sample_start_at_ms = now_ms
+                .saturating_add(1)
+                .max(cost_start_at.saturating_mul(1000));
+            *baseline = Some(OAuthQuotaBaseline {
+                window_start: start_at,
+                window_end: reset_at,
+                sample_start_at_ms: Some(sample_start_at_ms),
+                used_percent: current_used_percent,
+            });
+            (0.0, 0, 0)
+        }
+    } else {
+        let sample_start_at_ms = now_ms
+            .saturating_add(1)
+            .max(cost_start_at.saturating_mul(1000));
+        *baseline = Some(OAuthQuotaBaseline {
+            window_start: start_at,
+            window_end: reset_at,
+            sample_start_at_ms: Some(sample_start_at_ms),
+            used_percent: current_used_percent,
+        });
+        query_window_cost(
+            conn,
+            provider_id,
+            cost_start_at,
+            now_unix,
+            sample_start_at_ms,
+            now_ms,
+        )?
+    };
+    let baseline = baseline.as_ref().expect("initialized quota baseline");
     let used_usd = (sample_count > unpriced_count && cost_femto.is_finite())
         .then_some(cost_femto / USD_FEMTO_DENOM);
     let used_percent = current_used_percent - baseline.used_percent;
@@ -386,18 +486,233 @@ mod tests {
         assert_eq!(crate::request_logs::purge_expired(&db, 1, NOW).unwrap(), 4);
         let conn = db.open_connection().unwrap();
         for id in [1, 2, 3, 5] {
-            let (baseline, revision): (Option<String>, i64) = conn
+            let (baseline, revision, cost_start_at): (Option<String>, i64, Option<i64>) = conn
                 .query_row(
-                    "SELECT p.oauth_quota_baselines_json, s.revision FROM providers p
-                 JOIN provider_oauth_limit_snapshots s ON p.id = s.provider_id WHERE p.id = ?1",
+                    "SELECT p.oauth_quota_baselines_json, s.revision, p.oauth_cost_start_at
+                     FROM providers p
+                     JOIN provider_oauth_limit_snapshots s ON p.id = s.provider_id WHERE p.id = ?1",
                     [id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .unwrap();
             let affected = id == 1 || id == 3;
             assert_eq!(baseline.is_none(), affected, "provider {id}");
             assert_eq!(revision, if affected { 4 } else { 3 }, "provider {id}");
+            let expected_cost_start = if id == 5 { NOW } else { NOW - day };
+            assert_eq!(cost_start_at, Some(expected_cost_start), "provider {id}");
         }
+    }
+
+    #[test]
+    fn trusted_account_estimates_new_window_immediately_including_exhausted_5h() {
+        let conn = database();
+        let trusted_since = START - 3600;
+        insert(&conn, 1, START, Some(2_000_000_000_000_000));
+        insert(&conn, 1, NOW - 10, Some(4_000_000_000_000_000));
+
+        // Exhausting an entire 5h window before the first UI refresh still yields
+        // an estimate when the account was already trusted before window start.
+        let mut short_baseline = Some(OAuthQuotaBaseline {
+            window_start: START - 5 * 3600,
+            window_end: START,
+            sample_start_at_ms: Some((START - 5 * 3600) * 1000),
+            used_percent: 0.0,
+        });
+        let short = estimate_at_seconds(
+            &conn,
+            1,
+            OAuthQuotaWindow {
+                cost_start_at: Some(trusted_since),
+                ..window(0.0)
+            },
+            NOW,
+            &mut short_baseline,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(short.used_usd, Some(6.0));
+        assert_eq!(short.estimated_total_usd, Some(6.0));
+        assert_eq!(short.estimated_remaining_usd, Some(0.0));
+        assert_eq!(short.sample_count, 2);
+        let saved_short = short_baseline.as_ref().unwrap();
+        assert_eq!(saved_short.sample_start_at_ms, Some(START * 1000));
+        assert_eq!(saved_short.used_percent, 0.0);
+
+        // Weekly window also uses full-window costs from 0% and keeps updating.
+        let mut weekly_baseline = None;
+        let weekly_window = OAuthQuotaWindow {
+            duration_seconds: Some(7 * 24 * 3600),
+            reset_at: Some(START + 7 * 24 * 3600),
+            remaining_percent: Some(84.0),
+            cost_start_at: Some(trusted_since),
+        };
+        let weekly = estimate_at_seconds(&conn, 1, weekly_window, NOW, &mut weekly_baseline)
+            .unwrap()
+            .unwrap();
+        assert_eq!(weekly.used_usd, Some(6.0));
+        assert_eq!(weekly.estimated_total_usd, Some(37.5));
+        assert_eq!(weekly.estimated_remaining_usd, Some(31.5));
+
+        insert(&conn, 1, NOW + 10, Some(6_000_000_000_000_000));
+        let weekly_next = estimate_at_seconds(
+            &conn,
+            1,
+            OAuthQuotaWindow {
+                remaining_percent: Some(68.0),
+                ..weekly_window
+            },
+            NOW + 20,
+            &mut weekly_baseline,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(weekly_next.used_usd, Some(12.0));
+        assert_eq!(weekly_next.estimated_total_usd, Some(37.5));
+        assert_eq!(weekly_next.estimated_remaining_usd, Some(25.5));
+    }
+
+    #[test]
+    fn trusted_account_falls_back_to_differential_baseline_for_external_mid_window_and_drop() {
+        let conn = database();
+        let trusted_since = START - 3600;
+
+        // External usage only: upstream grew to 20% with zero local requests.
+        let mut external_baseline = None;
+        let external_window = OAuthQuotaWindow {
+            cost_start_at: Some(trusted_since),
+            ..window(80.0)
+        };
+        let first = estimate_at_seconds(&conn, 1, external_window, NOW, &mut external_baseline)
+            .unwrap()
+            .unwrap();
+        assert!(first.estimated_total_usd.is_none());
+        assert_eq!(first.sample_count, 0);
+        assert_eq!(external_baseline.as_ref().unwrap().used_percent, 20.0);
+
+        insert(&conn, 1, NOW + 5, Some(1_000_000_000_000_000));
+        let after_external = estimate_at_seconds(
+            &conn,
+            1,
+            OAuthQuotaWindow {
+                remaining_percent: Some(75.0),
+                ..external_window
+            },
+            NOW + 10,
+            &mut external_baseline,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(after_external.used_usd, Some(1.0));
+        assert_eq!(after_external.estimated_total_usd, Some(20.0));
+
+        // Mid-window login (`cost_start_at > start_at`) still uses differential sampling.
+        insert(&conn, 2, START + 200, Some(1_000_000_000_000_000));
+        let mut mid_login_baseline = None;
+        let mid_login_window = OAuthQuotaWindow {
+            cost_start_at: Some(START + 100),
+            ..window(80.0)
+        };
+        let mid_first =
+            estimate_at_seconds(&conn, 2, mid_login_window, NOW, &mut mid_login_baseline)
+                .unwrap()
+                .unwrap();
+        assert!(mid_first.estimated_total_usd.is_none());
+        assert_eq!(mid_login_baseline.as_ref().unwrap().used_percent, 20.0);
+
+        // Utilization drop within the same window must not re-include earlier logs.
+        insert(&conn, 3, START + 10, Some(4_000_000_000_000_000));
+        let mut drop_baseline = None;
+        let drop_window = OAuthQuotaWindow {
+            cost_start_at: Some(trusted_since),
+            ..window(80.0)
+        };
+        let initial = estimate_at_seconds(&conn, 3, drop_window, NOW, &mut drop_baseline)
+            .unwrap()
+            .unwrap();
+        assert_eq!(initial.estimated_total_usd, Some(20.0));
+
+        let dropped = estimate_at_seconds(
+            &conn,
+            3,
+            OAuthQuotaWindow {
+                remaining_percent: Some(100.0),
+                ..drop_window
+            },
+            NOW + 10,
+            &mut drop_baseline,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(dropped.estimated_total_usd.is_none());
+        assert_eq!(dropped.sample_count, 0);
+        assert_eq!(
+            drop_baseline.as_ref().unwrap().sample_start_at_ms,
+            Some((NOW + 10) * 1000 + 1)
+        );
+    }
+
+    #[test]
+    fn clearing_request_logs_advances_cost_start_at_so_in_progress_window_stays_differential() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::init_for_tests(&dir.path().join("clear-trusted.db")).unwrap();
+        let now = crate::shared::time::now_unix_seconds();
+        let window_start = now - 1800;
+        let window_reset = window_start + 5 * 3600;
+        {
+            let conn = db.open_connection().unwrap();
+            conn.execute(
+                "INSERT INTO providers(id, cli_key, name, base_url, api_key_plaintext,
+                   created_at, updated_at, auth_mode, oauth_access_token, oauth_cost_start_at)
+                 VALUES (1, 'codex', 'test', '', '', 1, 1, 'oauth', 'same-account', ?1)",
+                [window_start - 3600],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO request_logs(trace_id, cli_key, method, path, status,
+                   final_provider_id, created_at, cost_usd_femto)
+                 VALUES ('before-clear', 'codex', 'POST', '/responses', 200, 1, ?1, 4000000000000000)",
+                [window_start + 60],
+            )
+            .unwrap();
+        }
+        crate::data_management::request_logs_clear_all(&db).unwrap();
+        let conn = db.open_connection().unwrap();
+        let cost_start_at: Option<i64> = conn
+            .query_row(
+                "SELECT oauth_cost_start_at FROM providers WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(cost_start_at.is_some_and(|ts| ts > window_start));
+
+        // Even if a request arrives before the next UI sync, the in-progress window
+        // must re-baseline differentially rather than dividing by total utilization.
+        let post_clear = cost_start_at.unwrap() + 1;
+        conn.execute(
+            "INSERT INTO request_logs(trace_id, cli_key, method, path, status,
+               final_provider_id, created_at, cost_usd_femto)
+             VALUES ('after-clear', 'codex', 'POST', '/responses', 200, 1, ?1, 1000000000000000)",
+            [post_clear],
+        )
+        .unwrap();
+        let mut baseline = None;
+        let first = estimate_at_seconds(
+            &conn,
+            1,
+            OAuthQuotaWindow {
+                remaining_percent: Some(75.0),
+                reset_at: Some(window_reset),
+                duration_seconds: Some(5 * 3600),
+                cost_start_at,
+            },
+            post_clear + 5,
+            &mut baseline,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(first.estimated_total_usd.is_none());
+        assert_eq!(baseline.as_ref().unwrap().used_percent, 25.0);
     }
 
     const NOW: i64 = 1_800_000_000;

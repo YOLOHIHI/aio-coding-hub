@@ -438,7 +438,7 @@ pub fn purge_expired(db: &db::Db, retention_days: u32, now_unix: i64) -> AppResu
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| db_err!("failed to start request-log retention: {e}"))?;
-        let affected_providers: Vec<i64> = {
+        let affected_providers: Vec<(i64, bool)> = {
             let mut stmt = tx.prepare(
                 "WITH expired AS (
                    SELECT final_provider_id, cost_source_provider_id, created_at,
@@ -448,25 +448,29 @@ pub fn purge_expired(db: &db::Db, retention_days: u32, now_unix: i64) -> AppResu
                    FROM request_logs WHERE created_at < ?1
                    ORDER BY created_at, id LIMIT ?2
                  )
-                 SELECT DISTINCT p.id FROM expired l JOIN providers p
+                 SELECT
+                   p.id,
+                   MAX(CASE
+                     WHEN p.oauth_quota_baselines_json IS NULL
+                       OR l.completed_at_ms >= COALESCE(json_extract(p.oauth_quota_baselines_json, '$.short.sample_start_at_ms'),
+                                      json_extract(p.oauth_quota_baselines_json, '$.short.sample_start_at') * 1000,
+                                      9223372036854775807)
+                       OR l.completed_at_ms >= COALESCE(json_extract(p.oauth_quota_baselines_json, '$.weekly.sample_start_at_ms'),
+                                      json_extract(p.oauth_quota_baselines_json, '$.weekly.sample_start_at') * 1000,
+                                      9223372036854775807)
+                     THEN 1 ELSE 0
+                   END) AS invalidate_baseline
+                 FROM expired l JOIN providers p
                    ON p.id = l.final_provider_id OR p.id = l.cost_source_provider_id
                  WHERE p.auth_mode = 'oauth'
                    AND l.created_at >= COALESCE(p.oauth_cost_start_at, 0)
                    AND l.excluded_from_stats = 0 AND l.status >= 200 AND l.status < 300
                    AND l.error_code IS NULL
-                   AND (
-                     p.oauth_quota_baselines_json IS NULL
-                     OR l.completed_at_ms >= COALESCE(json_extract(p.oauth_quota_baselines_json, '$.short.sample_start_at_ms'),
-                                    json_extract(p.oauth_quota_baselines_json, '$.short.sample_start_at') * 1000,
-                                    9223372036854775807)
-                     OR l.completed_at_ms >= COALESCE(json_extract(p.oauth_quota_baselines_json, '$.weekly.sample_start_at_ms'),
-                                    json_extract(p.oauth_quota_baselines_json, '$.weekly.sample_start_at') * 1000,
-                                    9223372036854775807)
-                   )",
+                 GROUP BY p.id",
             ).map_err(|e| db_err!("failed to prepare expired quota samples: {e}"))?;
             let rows = stmt
                 .query_map(params![cutoff, RETENTION_PURGE_BATCH_SIZE as i64], |row| {
-                    row.get(0)
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? != 0))
                 })
                 .map_err(|e| db_err!("failed to query expired quota samples: {e}"))?;
             rows.collect::<Result<_, _>>()
@@ -481,11 +485,20 @@ pub fn purge_expired(db: &db::Db, retention_days: u32, now_unix: i64) -> AppResu
                 params![cutoff, RETENTION_PURGE_BATCH_SIZE as i64],
             )
             .map_err(|e| db_err!("failed to purge expired request_logs: {e}"))?;
-        for provider_id in affected_providers {
-            crate::domain::provider_oauth_quota_estimate::invalidate_sampling(
-                &tx,
-                Some(provider_id),
-            )?;
+        for (provider_id, invalidate_baseline) in affected_providers {
+            if invalidate_baseline {
+                crate::domain::provider_oauth_quota_estimate::invalidate_sampling_at(
+                    &tx,
+                    Some(provider_id),
+                    cutoff,
+                )?;
+            } else {
+                crate::domain::provider_oauth_quota_estimate::advance_cost_start_at(
+                    &tx,
+                    provider_id,
+                    cutoff,
+                )?;
+            }
         }
         tx.commit()
             .map_err(|e| db_err!("failed to commit request-log retention: {e}"))?;
